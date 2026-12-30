@@ -884,128 +884,27 @@ def _reddit_is_iosapps(tagline: str) -> bool:
     return t in ("r/iosapps", "iosapps")
 
 
-def _reddit_fallback_rows(limit: int = 40) -> List[dict]:
-    """Arctic Shift 维护不可用时的临时替代源：
-    聚合 Hacker News (Show HN / Ask HN 近 14 天高分帖)、Dev.to (#showdev) 与 Lobsters (Show)，
-    定位与原独立开发/创意子版块一致。Arctic Shift 恢复后会自动切回。"""
-    since_ts = int(time.time()) - 14 * 86400
-    buckets: Dict[str, List[dict]] = {}
-    order_keys: List[str] = []
-
-    def _add(tag: str, title: str, url: str):
-        title = (title or "").strip()
-        url = (url or "").strip()
-        if not title or not url:
-            return
-        if tag not in buckets:
-            buckets[tag] = []
-            order_keys.append(tag)
-        buckets[tag].append({"title": title, "url": url, "tagline": tag})
-
-    # 1. Hacker News Show HN / Ask HN（近 14 天按热度排序）
-    for hn_tag, label in (("show_hn", "Show HN"), ("ask_hn", "Ask HN")):
-        try:
-            r = SESSION.get(
-                "https://hn.algolia.com/api/v1/search",
-                params={
-                    "tags": hn_tag,
-                    "numericFilters": f"created_at_i>{since_ts}",
-                    "hitsPerPage": 15,
-                },
-                headers={"User-Agent": _REDDIT_UA},
-                timeout=15,
-            )
-            if r.status_code == 200:
-                for h in (r.json().get("hits") or []):
-                    oid = str(h.get("objectID") or "").strip()
-                    title = (h.get("title") or "").strip()
-                    url = (h.get("url") or "").strip() or (
-                        f"https://news.ycombinator.com/item?id={oid}" if oid else ""
-                    )
-                    _add(label, title, url)
-        except Exception as e:
-            print(f"  [Reddit-备用] {label} 抓取失败: {e}")
-
-    # 2. Dev.to #showdev（个人开发者作品展示）
-    try:
-        r = SESSION.get(
-            "https://dev.to/api/articles",
-            params={"tag": "showdev", "top": 14, "per_page": 12},
-            headers={"User-Agent": _REDDIT_UA},
-            timeout=15,
-        )
-        if r.status_code == 200 and isinstance(r.json(), list):
-            for it in r.json():
-                _add("Dev.to", it.get("title", ""), it.get("url", ""))
-    except Exception as e:
-        print(f"  [Reddit-备用] Dev.to 抓取失败: {e}")
-
-    # 3. Lobsters Show（独立工具/开源项目展示）
-    try:
-        r = SESSION.get(
-            "https://lobste.rs/t/show.json",
-            headers={"User-Agent": _REDDIT_UA},
-            timeout=15,
-        )
-        if r.status_code == 200 and isinstance(r.json(), list):
-            for it in r.json()[:12]:
-                url = (it.get("url") or "").strip() or (it.get("comments_url") or "").strip()
-                _add("Lobsters", it.get("title", ""), url)
-    except Exception as e:
-        print(f"  [Reddit-备用] Lobsters 抓取失败: {e}")
-
-    # 轮询混排，保证各来源都有曝光
-    merged: List[dict] = []
-    idx = {k: 0 for k in order_keys}
-    while len(merged) < limit and order_keys:
-        progressed = False
-        for k in order_keys:
-            i = idx[k]
-            if i < len(buckets[k]):
-                merged.append(buckets[k][i])
-                idx[k] = i + 1
-                progressed = True
-                if len(merged) >= limit:
-                    break
-        if not progressed:
-            break
-    return merged
-
-
 def fetch_reddit(limit: int = 40) -> List[dict]:
     """Reddit：逐个拉取目标子版块的最新帖，再整理展示顺序。
     官方 hot RSS 已关闭，这里用公开归档的最新帖代替热度序。
-    每个子版块至少 5 条；r/iosapps 固定排在最前，其余版块按配置顺序轮询。
-    当 Arctic Shift 维护不可用时，自动降级到独立开发社区备用源，恢复后自动切回。"""
+    每个子版块至少 5 条；r/iosapps 固定排在最前，其余版块按配置顺序轮询。"""
     limit = max(int(limit or 0), _REDDIT_MIN_PER_SUB * len(_REDDIT_SUBS))
     per_sub = _REDDIT_MIN_PER_SUB
     rows: List[dict] = []
-    consec_empty = 0
     for i, sub in enumerate(_REDDIT_SUBS):
         if i:
             time.sleep(1.2)
         got = _reddit_sub_rows(sub, per_sub)
         # 近 14 天不足 5 条时，放宽到一年，避免冷门版块凑不满
-        if got and len(got) < _REDDIT_MIN_PER_SUB:
+        if len(got) < _REDDIT_MIN_PER_SUB:
             time.sleep(1.2)
             wider = _reddit_sub_rows(sub, per_sub, after="1year")
             if len(wider) > len(got):
                 got = wider
-        if not got:
-            consec_empty += 1
-            # 连续前 2 个核心版块都完全无数据，说明归档服务整体宕机，快速熔断切备用源
-            if not rows and consec_empty >= 2:
-                print("  [Reddit] Arctic Shift 连续失败，自动切换至独立开发社区备用源")
-                break
-        else:
-            consec_empty = 0
-            rows.extend(got)
-
+        rows.extend(got)
     if not rows:
-        rows = _reddit_fallback_rows(limit)
-        if not rows:
-            print("  [Reddit] 主源与备用源均无数据，模块为空")
-            return []
+        print("  [Reddit] 各版块均无数据，模块为空")
+        return []
 
     ios_rows = [r for r in rows if _reddit_is_iosapps(r.get("tagline", ""))]
     other_rows = [r for r in rows if not _reddit_is_iosapps(r.get("tagline", ""))]
